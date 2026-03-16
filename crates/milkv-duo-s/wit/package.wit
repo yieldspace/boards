@@ -1,0 +1,75 @@
+package boards:milkv-duo-s@0.1.0;
+
+/// Milk-V Duo S board metadata and SoC-pin-to-label resolver API.
+@since(version = 0.1.0)
+interface board {
+  /// SoC pin identifiers exposed by the Milk-V Duo S board API.
+  @since(version = 0.1.0)
+  enum soc-pin {
+    a16,
+    a17,
+    a18,
+    a19,
+    a20,
+    a27,
+    a28,
+    b11,
+    b12,
+    b13,
+    b14,
+    b15,
+    b16,
+    b18,
+    b19,
+    b20,
+    b21,
+    b22,
+  }
+
+  /// Board-side pin resolution errors.
+  @since(version = 0.1.0)
+  variant board-error {
+    /// Requested direction is not available for this SoC pin.
+    mode-not-supported,
+  }
+
+  /// Static metadata for one Duo S GPIO pin.
+  @since(version = 0.1.0)
+  record pin-info {
+    soc-pin: soc-pin,
+    soc-name: string,
+    header: string,
+    physical-pin: u8,
+    gpio-num: u16,
+    canonical-label: string,
+    aliases: list<string>,
+    supports-input: bool,
+    supports-output: bool,
+  }
+
+  /// List all GPIO-capable SoC pins exposed by this board package.
+  @since(version = 0.1.0)
+  list-soc-pins: func() -> list<soc-pin>;
+
+  /// Return static metadata for one SoC pin.
+  @since(version = 0.1.0)
+  describe-pin: func(pin: soc-pin) -> pin-info;
+
+  /// Resolve the canonical label for input-only acquisition.
+  @since(version = 0.1.0)
+  resolve-digital-in-label: func(pin: soc-pin) -> result<string, board-error>;
+
+  /// Resolve the canonical label for output-only acquisition.
+  @since(version = 0.1.0)
+  resolve-digital-out-label: func(pin: soc-pin) -> result<string, board-error>;
+
+  /// Resolve the canonical label for bidirectional acquisition.
+  @since(version = 0.1.0)
+  resolve-digital-in-out-label: func(pin: soc-pin) -> result<string, board-error>;
+}
+
+/// World for the Milk-V Duo S embedded resource provider and resolver API.
+@since(version = 0.1.0)
+world board-provider {
+  export board;
+}

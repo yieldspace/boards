@@ -1,0 +1,7 @@
+name = "milkv-duo-s"
+main = "../../target/wasm32-wasip2/release/milkv_duo_s.wasm"
+
+[[dependencies]]
+version = "0.1.0"
+kind = "native"
+oci = "ghcr.io/yieldspace/imago/experimental-gpio"
