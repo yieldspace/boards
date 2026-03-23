@@ -1,0 +1,192 @@
+name: release-boards
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-boards-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create git tags and GitHub releases
+    runs-on: ubuntu-24.04
+    outputs:
+      releases_created: ${{ steps.release-plz.outputs.releases_created }}
+      releases: ${{ steps.release-plz.outputs.releases }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Run release-plz
+        id: release-plz
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    name: Publish released board Wasm to GHCR
+    needs: release
+    if: needs.release.outputs.releases_created == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASES: ${{ needs.release.outputs.releases }}
+      REPOSITORY_OWNER: ${{ github.repository_owner }}
+      WKG_OCI_USERNAME: ${{ github.actor }}
+      WKG_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Install wkg
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wkg
+
+      - name: Resolve released board crates
+        id: targets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${RELEASES}" || "${RELEASES}" == "[]" ]]; then
+            echo "::error::release-plz reported releases_created=true but did not return any releases."
+            exit 1
+          fi
+
+          metadata="$(cargo metadata --format-version 1 --no-deps)"
+          owner_lc="$(printf '%s' "${REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          publish_list='[]'
+
+          while IFS= read -r release; do
+            package_name="$(jq -r '.package_name' <<<"${release}")"
+            version="$(jq -r '.version' <<<"${release}")"
+
+            package_json="$(jq -ce --arg name "${package_name}" '
+              first(
+                .packages[]
+                | select(.name == $name)
+                | select(.manifest_path | test("/crates/"))
+              )
+            ' <<<"${metadata}")" || {
+              echo "::error::released package '${package_name}' was not found under crates/*."
+              exit 1
+            }
+
+            manifest_path="$(jq -r '.manifest_path' <<<"${package_json}")"
+            target_name="$(jq -re '
+              first(
+                .targets[]
+                | select((.crate_types // []) | index("cdylib"))
+                | .name
+              )
+            ' <<<"${package_json}")" || {
+              echo "::error::released package '${package_name}' does not define a cdylib target: ${manifest_path}"
+              exit 1
+            }
+
+            reference="ghcr.io/${owner_lc}/boards/${package_name}:${version}"
+            publish_list="$(
+              jq -cn \
+                --argjson current "${publish_list}" \
+                --arg package_name "${package_name}" \
+                --arg version "${version}" \
+                --arg manifest_path "${manifest_path}" \
+                --arg target_name "${target_name}" \
+                --arg reference "${reference}" '
+                  $current + [{
+                    package_name: $package_name,
+                    version: $version,
+                    manifest_path: $manifest_path,
+                    target_name: $target_name,
+                    reference: $reference
+                  }]
+                '
+            )"
+          done < <(jq -c '.[]' <<<"${RELEASES}")
+
+          if [[ "$(jq 'length' <<<"${publish_list}")" -eq 0 ]]; then
+            echo "::error::no crates/* cdylib release targets were resolved from release-plz output."
+            exit 1
+          fi
+
+          echo "Resolved publish targets:"
+          jq '.' <<<"${publish_list}"
+
+          {
+            echo 'publish_list<<EOF'
+            echo "${publish_list}"
+            echo 'EOF'
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and publish released board Wasm
+        shell: bash
+        env:
+          PUBLISH_LIST: ${{ steps.targets.outputs.publish_list }}
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r target; do
+            package_name="$(jq -r '.package_name' <<<"${target}")"
+            version="$(jq -r '.version' <<<"${target}")"
+            target_name="$(jq -r '.target_name' <<<"${target}")"
+            reference="$(jq -r '.reference' <<<"${target}")"
+            wasm_file="target/wasm32-wasip2/release/${target_name}.wasm"
+
+            echo "Building ${package_name} v${version}"
+            cargo build -p "${package_name}" --target wasm32-wasip2 --release
+
+            if [[ ! -f "${wasm_file}" ]]; then
+              echo "::error::built wasm artifact was not found: ${wasm_file}"
+              exit 1
+            fi
+
+            pull_file="$(mktemp)"
+            pull_log="$(mktemp)"
+
+            set +e
+            wkg oci pull "${reference}" -o "${pull_file}" >"${pull_log}" 2>&1
+            rc=$?
+            set -e
+
+            if [[ ${rc} -eq 0 ]]; then
+              echo "::error::OCI reference already exists: ${reference}"
+              exit 1
+            fi
+
+            if ! grep -Eiq 'manifest unknown|name unknown|not found|404' "${pull_log}"; then
+              echo "::error::failed to check existing OCI reference: ${reference}"
+              sed -n '1,120p' "${pull_log}"
+              exit 1
+            fi
+
+            echo "Publishing ${reference}"
+            wkg oci push "${reference}" "${wasm_file}"
+          done < <(jq -c '.[]' <<<"${PUBLISH_LIST}")
